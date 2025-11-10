@@ -1228,7 +1228,8 @@ __device__ int combine_token(bool is_token_in_rank, int head_idx,
                              int4* combined_row, float* combined_topk_weights,
                              const int4* bias_0_int4, const int4* bias_1_int4,
                              int num_max_recv_tokens, const GetAddrFn& get_addr_fn, const ReceiveTWFn& recv_tw_fn,
-                             uint8_t* smem_ptr, uint32_t (&tma_phase)[kNumStages]) {
+                             uint8_t* smem_ptr, uint32_t (&tma_phase)[kNumStages], 
+                             const int64_t *topk_idx_row = nullptr, const float *topk_weights_row = nullptr, int4 *origin_x_row = nullptr) {
     constexpr auto kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
 
     // Broadcast current heads
@@ -1297,6 +1298,16 @@ __device__ int combine_token(bool is_token_in_rank, int head_idx,
         // Flush all writes
         tma_store_wait();
     } else {
+        // [do] 求zero expert的weight sum
+        float topk_weights_reg = 0;
+        if (origin_x_row != nullptr) {
+            EP_DEVICE_ASSERT(topk_idx_row != nullptr && topk_weights_row != nullptr);
+            for (int i = 0; i < num_topk; i ++) {
+                if (topk_idx_row[i] == -1)
+                    topk_weights_reg += topk_weights_row[i];
+            }
+        }
+
         #pragma unroll
         for (int i = lane_id; i < hidden_int4; i += 32) {
             // Read bias
@@ -1334,6 +1345,16 @@ __device__ int combine_token(bool is_token_in_rank, int head_idx,
                     values[k] += static_cast<float>(recv_value_dtypes[k]);
             }
 
+            // [do] 确定values是否要加上origin_x
+            if(topk_weights_reg != 0) {
+                #pragma unroll
+                for (int k = 0; k < kDtypePerInt4; ++ k) {
+                    values[k] += static_cast<float>(
+                        reinterpret_cast<dtype_t*>(origin_x_row + i)[k]
+                    ) * topk_weights_reg;
+                }
+            }
+
             // Cast back to `dtype_t` and write
             int4 out_int4;
             auto out_dtypes = reinterpret_cast<dtype_t*>(&out_int4);
@@ -1369,7 +1390,7 @@ template<bool kLowLatencyMode,
 __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1)
 combine(int4* combined_x, float* combined_topk_weights,
         const bool* is_combined_token_in_rank,
-        const int4* x, const float* topk_weights,
+        const int4* x, const float* topk_weights, const int64_t* topk_idx_ori, const float* origin_topk_weights, void* origin_x,
         const int4* bias_0, const int4* bias_1,
         const int* combined_rdma_head, const int* combined_nvl_head,
         const SourceMeta* src_meta, const int* rdma_channel_prefix_matrix, const int* rdma_rank_prefix_sum, const int* gbl_channel_prefix_matrix,
@@ -1760,7 +1781,10 @@ combine(int4* combined_x, float* combined_topk_weights,
                                                                                       bias_0 == nullptr ? nullptr : bias_0 + token_idx * hidden_int4,
                                                                                       bias_1 == nullptr ? nullptr : bias_1 + token_idx * hidden_int4,
                                                                                       num_max_rdma_chunked_recv_tokens, get_addr_fn, recv_tw_fn,
-                                                                                      nullptr, dummy_tma_phases);
+                                                                                      nullptr, dummy_tma_phases,
+                                                                                      topk_idx_ori != nullptr ? topk_idx_ori + token_idx * num_topk : nullptr, 
+                                                                                      origin_topk_weights != nullptr ? origin_topk_weights + token_idx * num_topk : nullptr, 
+                                                                                      origin_x != nullptr ? reinterpret_cast<int4*>(origin_x) + token_idx * hidden_int4 : nullptr);
             }
 
             // Retired
@@ -1819,7 +1843,7 @@ combine(int4* combined_x, float* combined_topk_weights,
 void combine(cudaDataType_t type,
              void* combined_x, float* combined_topk_weights,
              const bool* is_combined_token_in_rank,
-             const void* x, const float* topk_weights,
+             const void* x, const float* topk_weights, const int64_t* topk_idx_ori ,const float* origin_topk_weights, void *origin_x,
              const void* bias_0, const void* bias_1,
              const int* combined_rdma_head, const int* combined_nvl_head,
              const void* src_meta, const int* rdma_channel_prefix_matrix, const int* rdma_rank_prefix_sum, const int* gbl_channel_prefix_matrix,
@@ -1838,7 +1862,7 @@ void combine(cudaDataType_t type,
     SET_SHARED_MEMORY_FOR_TMA(combine_func); \
     LAUNCH_KERNEL(&cfg, combine_func, \
                   reinterpret_cast<int4*>(combined_x), combined_topk_weights, is_combined_token_in_rank, \
-                  reinterpret_cast<const int4*>(x), topk_weights, \
+                  reinterpret_cast<const int4*>(x), topk_weights, topk_idx_ori, origin_topk_weights, origin_x, \
                   reinterpret_cast<const int4*>(bias_0), reinterpret_cast<const int4*>(bias_1), \
                   combined_rdma_head, combined_nvl_head, \
                   reinterpret_cast<const SourceMeta*>(src_meta), rdma_channel_prefix_matrix, rdma_rank_prefix_sum, gbl_channel_prefix_matrix, \

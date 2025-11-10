@@ -932,7 +932,7 @@ Buffer::internode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
-Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights,
+Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights, const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& origin_topk_weights, const std::optional<torch::Tensor> &origin_x,
                           const std::optional<torch::Tensor>& bias_0, const std::optional<torch::Tensor>& bias_1,
                           const torch::Tensor& src_meta, const torch::Tensor& is_combined_token_in_rank,
                           const torch::Tensor& rdma_channel_prefix_matrix, const torch::Tensor& rdma_rank_prefix_sum, const torch::Tensor& gbl_channel_prefix_matrix,
@@ -983,6 +983,9 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
     auto combined_topk_weights = std::optional<torch::Tensor>();
     float* topk_weights_ptr = nullptr;
     float* combined_topk_weights_ptr = nullptr;
+    int64_t* topk_idx_ptr = nullptr;
+    float* ori_topk_weights_ptr = nullptr;
+    void* origin_x_ptr = nullptr;
     if (topk_weights.has_value()) {
         EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_contiguous());
         EP_HOST_ASSERT(topk_weights->size(0) == num_tokens);
@@ -991,6 +994,12 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
         topk_weights_ptr = topk_weights->data_ptr<float>();
         combined_topk_weights = torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
         combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
+    }
+
+    if (origin_x.has_value()) {
+        topk_idx_ptr = topk_idx->data_ptr<int64_t>();
+        ori_topk_weights_ptr = origin_topk_weights->data_ptr<float>();
+        origin_x_ptr = origin_x->data_ptr();
     }
 
     // Extra check for avoid-dead-lock design
@@ -1024,7 +1033,7 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
     internode::combine(at::cuda::ScalarTypeToCudaDataType(x.scalar_type()),
                        combined_x.data_ptr(), combined_topk_weights_ptr,
                        is_combined_token_in_rank.data_ptr<bool>(),
-                       x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
+                       x.data_ptr(), topk_weights_ptr, topk_idx_ptr, ori_topk_weights_ptr, origin_x_ptr, bias_ptrs[0], bias_ptrs[1],
                        combined_rdma_head.data_ptr<int>(), combined_nvl_head.data_ptr<int>(),
                        src_meta.data_ptr(), rdma_channel_prefix_matrix.data_ptr<int>(), rdma_rank_prefix_sum.data_ptr<int>(), gbl_channel_prefix_matrix.data_ptr<int>(),
                        num_tokens, num_combined_tokens, hidden, num_topk,
@@ -1093,7 +1102,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                              const std::optional<torch::Tensor>& dispatch_wait_recv_cost_stats,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              bool use_fp8, bool round_scale, bool use_ue8m0,
-                             bool async, bool return_recv_hook) {
+                             bool async, bool return_recv_hook, int num_sms) {
 #ifndef DISABLE_NVSHMEM
     EP_HOST_ASSERT(low_latency_mode);
 
@@ -1178,7 +1187,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                num_topk, num_experts, rank, num_ranks,
                                use_fp8, round_scale, use_ue8m0,
-                               workspace, num_device_sms,
+                               workspace, num_sms > 0 ? num_sms : num_device_sms,
                                launch_stream, phases);
     };
     launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
@@ -1207,12 +1216,12 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 }
 
 std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
-Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
+Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights, const std::optional<torch::Tensor>& origin_x,
                             const torch::Tensor& src_info, const torch::Tensor& layout_range,
                             const std::optional<torch::Tensor>& combine_wait_recv_cost_stats,
                             int num_max_dispatch_tokens_per_rank, int num_experts,
                             bool use_logfmt, bool zero_copy, bool async, bool return_recv_hook,
-                            const std::optional<torch::Tensor>& out) {
+                            const std::optional<torch::Tensor>& out, int num_sms) {
 #ifndef DISABLE_NVSHMEM
     EP_HOST_ASSERT(low_latency_mode);
 
@@ -1271,7 +1280,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
     auto launcher = [=](int phases) {
-        internode_ll::combine(combined_x.data_ptr(),
+        internode_ll::combine(combined_x.data_ptr(), origin_x.has_value() ? origin_x.value().data_ptr() : nullptr,
                               buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer,
                               buffer.combine_rdma_send_buffer,
                               x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(),
@@ -1281,7 +1290,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                               num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
                               num_topk, num_experts, rank, num_ranks,
                               use_logfmt,
-                              workspace, num_device_sms,
+                              workspace, num_sms > 0 ? num_sms : num_device_sms,
                               launch_stream, phases, zero_copy);
     };
     launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));

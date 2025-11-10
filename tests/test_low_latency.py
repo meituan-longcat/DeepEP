@@ -11,7 +11,7 @@ from typing import Optional
 import deep_ep
 from utils import init_dist, bench, bench_kineto, calc_diff, hash_tensor, per_token_cast_back
 
-
+num_sms = 64
 def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
               rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer,
               use_logfmt: bool = False, seed: int = 0):
@@ -41,7 +41,9 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
 
     # Randomly mask some positions
     for i in range(10):
-        topk_idx[random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)] = -1
+        masked_token_idx, masked_expert_idx = random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)
+        topk_idx[masked_token_idx, masked_expert_idx] = -1
+        topk_weights[masked_token_idx, masked_expert_idx] = 1
 
     # Check dispatch correctness
     do_check = True
@@ -108,10 +110,11 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                             combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x, topk_idx, topk_weights, handle,
                                                                                 use_logfmt=use_logfmt,
                                                                                 async_finish=not return_recv_hook, zero_copy=zero_copy,
-                                                                                return_recv_hook=return_recv_hook, out=out)
+                                                                                return_recv_hook=return_recv_hook, out=out, origin_x=current_x, num_sms=num_sms)
                             hook() if return_recv_hook else event.current_stream_wait()
                             if do_check:
-                                diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
+                                # diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
+                                diff = calc_diff(current_x * topk_weights.sum(dim=1).view(-1, 1), combined_x)
                                 assert torch.isnan(combined_x).sum().item() == 0
                                 assert diff < (9e-4 if dispatch_use_fp8 else 1e-5), f'Error: {diff=}, {dispatch_use_fp8=}, {zero_copy=}'
                                 hash_value ^= hash_tensor(combined_x)
@@ -131,7 +134,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                                         use_fp8=True, async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x, topk_idx, topk_weights, handle,
-                                                             use_logfmt=use_logfmt, return_recv_hook=return_recv_hook)
+                                                             use_logfmt=use_logfmt, return_recv_hook=return_recv_hook, origin_x=current_x, num_sms=num_sms)
         large_gemm_with_hook(hook) if return_recv_hook else None
 
     # Calculate bandwidth
@@ -194,7 +197,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist.barrier()
     dist.destroy_process_group()
 
-
+# python3 tests/test_low_latency.py --num-topk 12 --num-experts 512 --hidden 6144
 if __name__ == '__main__':
     # TODO: you may modify NUMA binding for less CPU overhead
     # TODO: buggy with `num_tokens=512`

@@ -347,7 +347,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               bool use_fp8, bool round_scale, bool use_ue8m0,
               void* workspace, int num_device_sms,
               cudaStream_t stream, int phases) {
-    constexpr int kNumMaxTopK = 9;
+    constexpr int kNumMaxTopK = 12;
     const int num_warp_groups = ceil_div(num_experts, num_device_sms);
     const int num_warps_per_group = 32 / num_warp_groups;
     EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0);
@@ -553,7 +553,7 @@ __forceinline__ __device__ void decode_and_accumulate(uint32_t* ld_buffer, float
 
 template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kNumMaxUnrolls>
 __global__ __launch_bounds__(1024, 1) void
-combine(void* combined_x,
+combine(void* combined_x, void* origin_x,
         void* rdma_recv_x, int* rdma_recv_flag, void* rdma_send_x,
         const void* x, const int64_t* topk_idx, const float* topk_weights,
         const int* src_info, const int64_t* layout_range,
@@ -827,16 +827,29 @@ combine(void* combined_x,
         EP_STATIC_ASSERT(kNumMaxTopk <= 32, "Invalid number of topks");
         if (decode_warp_idx == num_decode_warps) {
             // TMA load warp
+            float topk_weights_by_lane = 0;
             for (int token_idx = sm_id + num_sms * group_idx; token_idx < num_combined_tokens; token_idx += num_sms * num_groups) {
-                if (lane_id < num_topk)
+                if (lane_id < num_topk) {
                     topk_idx_by_lane = static_cast<int>(__ldg(topk_idx + token_idx * num_topk + lane_id));
-                for (int i = 0; i < num_topk; ++ i) {
+                    topk_weights_by_lane = __ldg(topk_weights + token_idx * num_topk + lane_id);
+                }
+                for (int i = 0; i < num_topk + 1; ++ i) {
                     int topk_idx_reg = __shfl_sync(0xffffffff, topk_idx_by_lane, i);
-                    if (topk_idx_reg < 0)
+                    float topk_weights_reg = __shfl_sync(0xffffffff, topk_weights_by_lane, i);
+                    if (topk_idx_reg < 0) {
+                        (lane_id == num_topk) ? (topk_weights_by_lane += topk_weights_reg) : 0;
                         continue;
+                    }
+
+                    if (i == num_topk && topk_weights_reg == 0)
+                        continue;
+                    if (topk_weights_reg != 0)
+                        EP_DEVICE_ASSERT(origin_x != nullptr);
 
                     mbarrier_wait<true>(empty_barriers[stage_idx], tma_phase, stage_idx);
-                    auto buffer = static_cast<uint8_t*>(rdma_recv_x) + (topk_idx_reg * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot;
+                    auto buffer = (i != num_topk) ?
+                        static_cast<uint8_t*>(rdma_recv_x) + (topk_idx_reg * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot :
+                        static_cast<uint8_t*>(origin_x) + token_idx * kHidden * sizeof(__nv_bfloat16);
                     if constexpr (kUseLogFMT) {
                         logfmt_check_amaxmin<kNumDivisions / 2, kNumSendUnrolls, kNumRecvUnrolls>(
                             buffer, reinterpret_cast<float2*>(log_amax_buffers[stage_idx]),
@@ -858,7 +871,7 @@ combine(void* combined_x,
             }
         } else {
             // Reduction warps
-            float topk_weights_by_lane;
+            float topk_weights_by_lane = 0;
             for (int token_idx = sm_id + num_sms * group_idx; token_idx < num_combined_tokens; token_idx += num_sms * num_groups) {
                 if (lane_id < num_topk) {
                     topk_idx_by_lane = static_cast<int>(__ldg(topk_idx + token_idx * num_topk + lane_id));
@@ -867,10 +880,14 @@ combine(void* combined_x,
                 __syncwarp();
 
                 float combined_values[kNumElemsPerInt4 * kNumRecvUnrolls] = {0.0f};
-                for (int i = 0; i < num_topk; ++ i) {
-                    if (__shfl_sync(0xffffffff, topk_idx_by_lane, i) < 0)
-                        continue;
+                for (int i = 0; i < num_topk + 1; ++ i) {
                     const auto& topk_weight = __shfl_sync(0xffffffff, topk_weights_by_lane, i);
+                    if (__shfl_sync(0xffffffff, topk_idx_by_lane, i) < 0) {
+                        (lane_id == num_topk) ? (topk_weights_by_lane += topk_weight) : 0;
+                        continue;
+                    }
+                    if (i == num_topk && topk_weight == 0)
+                        continue;
 
                     mbarrier_wait<true>(full_barriers[stage_idx], tma_phase, stage_idx);
                     if constexpr (kUseLogFMT) {
@@ -917,7 +934,7 @@ combine(void* combined_x,
     }
 }
 
-void combine(void* combined_x,
+void combine(void* combined_x, void* origin_x,
              void* rdma_recv_x, int* rdma_recv_flag, void* rdma_send_x,
              const void* x, const int64_t* topk_idx, const float* topk_weights,
              const int* src_info, const int64_t* layout_range,
@@ -928,7 +945,7 @@ void combine(void* combined_x,
              bool use_logfmt,
              void* workspace, int num_device_sms,
              cudaStream_t stream, int phases, bool zero_copy) {
-    constexpr int kNumMaxTopk = 9;
+    constexpr int kNumMaxTopk = 12;
     const int num_warp_groups = ceil_div(num_experts, num_device_sms);
     const int num_warps_per_group = 32 / num_warp_groups;
     const int num_recv_per_sm = ceil_div(num_combined_tokens, num_device_sms);
@@ -968,7 +985,7 @@ auto combine_func = use_logfmt ? \
     combine<false, hidden, kNumMaxTopk, kNumMaxUnrolls>; \
 SET_SHARED_MEMORY_FOR_TMA(combine_func); \
 LAUNCH_KERNEL(&cfg, combine_func, \
-              combined_x, \
+              combined_x, origin_x, \
               rdma_recv_x, rdma_recv_flag, rdma_send_x, \
               x, topk_idx, topk_weights, src_info, layout_range, \
               combine_wait_recv_cost_stats, \

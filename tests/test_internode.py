@@ -116,7 +116,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
             for current_x in (x_pure_rand, x, x_pure_rand_e4m3, x_e4m3):
                 for with_topk in (False, True):
                     is_rand = current_x is x_pure_rand or current_x is x_pure_rand_e4m3
-                    if not with_topk or isinstance(current_x, tuple) or is_rand:
+                    if not with_topk or isinstance(current_x, tuple):
                         continue
                     if local_rank == 0:
                         print(f'[testing] Running with {"FP8" if isinstance(current_x, tuple) else "BF16"}, {"with" if with_topk else "without"} top-k (async={async_mode}, previous={previous_mode}) ...', flush=True, end='')
@@ -170,7 +170,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
                     bias_1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
                     combine_args = {'x': recv_x, 'bias': (bias_0, bias_1), 'handle': handle, 'config': config, 'async_finish': async_mode}
                     if with_topk:
-                        combine_args.update({'topk_weights': recv_topk_weights, 'topk_idx': topk_idx, 'origin_topk_weights': topk_weights, 'origin_x': current_x})
+                        combine_args.update({'topk_weights': recv_topk_weights, 'topk_idx': topk_idx, 'origin_topk_weights': topk_weights_pure_rand if is_rand else topk_weights, 'origin_x': current_x})
                     if previous_mode:
                         combine_args.update({'previous_event': buffer.capture()})
                     combined_x, combined_topk_weights, event = buffer.combine(**combine_args)

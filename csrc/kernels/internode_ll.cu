@@ -827,8 +827,8 @@ combine(void* combined_x, void* origin_x,
         EP_STATIC_ASSERT(kNumMaxTopk <= 32, "Invalid number of topks");
         if (decode_warp_idx == num_decode_warps) {
             // TMA load warp
-            float topk_weights_by_lane = 0;
             for (int token_idx = sm_id + num_sms * group_idx; token_idx < num_combined_tokens; token_idx += num_sms * num_groups) {
+                float topk_weights_by_lane = 0;
                 if (lane_id < num_topk) {
                     topk_idx_by_lane = static_cast<int>(__ldg(topk_idx + token_idx * num_topk + lane_id));
                     topk_weights_by_lane = __ldg(topk_weights + token_idx * num_topk + lane_id);
@@ -871,8 +871,8 @@ combine(void* combined_x, void* origin_x,
             }
         } else {
             // Reduction warps
-            float topk_weights_by_lane = 0;
             for (int token_idx = sm_id + num_sms * group_idx; token_idx < num_combined_tokens; token_idx += num_sms * num_groups) {
+                float topk_weights_by_lane = 0;
                 if (lane_id < num_topk) {
                     topk_idx_by_lane = static_cast<int>(__ldg(topk_idx + token_idx * num_topk + lane_id));
                     topk_weights_by_lane = __ldg(topk_weights + token_idx * num_topk + lane_id);

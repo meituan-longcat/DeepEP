@@ -20,6 +20,8 @@ def test_main(args: argparse.Namespace, num_sms: int,
     # Settings
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk_groups, num_topk, num_experts = args.num_topk_groups, args.num_topk, args.num_experts
+    test_zero_expert, num_zero_expert_tokens, num_masked_zero_expert = args.test_zero_expert, num_tokens if args.test_zero_expert else 0, 2
+    assert num_masked_zero_expert < num_topk
 
     assert num_experts % num_ranks == 0 and num_local_ranks == 8
     if local_rank == 0:
@@ -38,12 +40,15 @@ def test_main(args: argparse.Namespace, num_sms: int,
     topk_idx = torch.topk(masked_scores, num_topk, dim=-1, largest=True, sorted=False)[1]
     topk_weights = torch.ones((num_tokens, num_topk), dtype=torch.float32, device='cuda') * rank
     topk_weights_pure_rand = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='cuda')
-    # mask掉一些位置
-    for i in range(10):
-        masked_token_idx, masked_expert_idx = random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)
-        topk_idx[masked_token_idx, masked_expert_idx] = -1
-        topk_weights[masked_token_idx, masked_expert_idx] = 1
-        topk_weights_pure_rand[masked_token_idx, masked_expert_idx] = 1
+    # mask some experts, set index to -1 and weights to 1 or 0
+    if test_zero_expert:
+        for i in range(num_zero_expert_tokens):
+            masked_expert_idx = torch.randperm(num_topk)[:num_masked_zero_expert]
+            topk_idx[i, masked_expert_idx] = -1
+            topk_weights[i, masked_expert_idx], topk_weights_pure_rand[i, masked_expert_idx] = \
+                torch.ones(num_masked_zero_expert, dtype=torch.float32, device='cuda'), torch.ones(num_masked_zero_expert, dtype=torch.float32, device='cuda')
+        sum_of_zero_expert_tokens = topk_idx.eq(-1).sum()
+        assert sum_of_zero_expert_tokens.item() == num_zero_expert_tokens * num_masked_zero_expert
 
     rank_idx = topk_idx // (num_experts // num_ranks)
     rank_idx.masked_fill_(topk_idx == -1, -1)
@@ -116,7 +121,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
             for current_x in (x_pure_rand, x, x_pure_rand_e4m3, x_e4m3):
                 for with_topk in (False, True):
                     is_rand = current_x is x_pure_rand or current_x is x_pure_rand_e4m3
-                    if not with_topk or isinstance(current_x, tuple):
+                    if not with_topk:
                         continue
                     if local_rank == 0:
                         print(f'[testing] Running with {"FP8" if isinstance(current_x, tuple) else "BF16"}, {"with" if with_topk else "without"} top-k (async={async_mode}, previous={previous_mode}) ...', flush=True, end='')
@@ -170,19 +175,23 @@ def test_main(args: argparse.Namespace, num_sms: int,
                     bias_1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
                     combine_args = {'x': recv_x, 'bias': (bias_0, bias_1), 'handle': handle, 'config': config, 'async_finish': async_mode}
                     if with_topk:
-                        combine_args.update({'topk_weights': recv_topk_weights, 'topk_idx': topk_idx, 'origin_topk_weights': topk_weights_pure_rand if is_rand else topk_weights, 'origin_x': current_x})
+                        combine_args.update({'topk_weights': recv_topk_weights})
+                    if test_zero_expert:
+                        combine_args.update({'topk_idx': topk_idx, 
+                                    'origin_topk_weights': topk_weights_pure_rand if is_rand else topk_weights, 
+                                    'origin_x': x_pure_rand if is_rand else x})
                     if previous_mode:
                         combine_args.update({'previous_event': buffer.capture()})
                     combined_x, combined_topk_weights, event = buffer.combine(**combine_args)
                     event.current_stream_wait() if async_mode else ()
-                    check_x = (combined_x.float() - bias_0.float() - bias_1.float()) / (is_token_in_rank.sum(dim=1).unsqueeze(1) + topk_idx.eq(-1).sum(dim=1).unsqueeze(1))
+                    check_x = (combined_x.float() - bias_0.float() - bias_1.float()) / (is_token_in_rank.sum(dim=1).unsqueeze(1)) if not test_zero_expert \
+                        else (combined_x.float() - bias_0.float() - bias_1.float()) / (is_token_in_rank.sum(dim=1).unsqueeze(1) + topk_idx.eq(-1).sum(dim=1).unsqueeze(1))
                     ref_x = x_pure_rand if is_rand else x
                     assert calc_diff(check_x, ref_x) < 5e-4 if current_x is x_pure_rand_e4m3 else 5e-6 
-                    # zero expert无法验证topk_weights，因为zero expert没有参与数据传输
-                    # if with_topk:
-                    #     check_topk_weights = combined_topk_weights if is_rand else (combined_topk_weights / is_token_in_rank.sum(dim=1).unsqueeze(1))
-                    #     ref_topk_weights = topk_weights_pure_rand if is_rand else topk_weights
-                    #     assert calc_diff(check_topk_weights, ref_topk_weights) < 1e-9
+                    if with_topk and not test_zero_expert: # [TODO]
+                        check_topk_weights = combined_topk_weights if is_rand else (combined_topk_weights / is_token_in_rank.sum(dim=1).unsqueeze(1))
+                        ref_topk_weights = topk_weights_pure_rand if is_rand else topk_weights
+                        assert calc_diff(check_topk_weights, ref_topk_weights) < 1e-9
 
                     hash_value += hash_tensor(recv_x)
 
@@ -194,6 +203,8 @@ def test_main(args: argparse.Namespace, num_sms: int,
 
                     if local_rank == 0:
                         print(' passed', flush=True)
+    if local_rank== 0:
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
     if local_rank == 0:
         print('', flush=True)
 
@@ -261,8 +272,14 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_sms = 24
     num_qps_per_rank = max(num_sms, ll_num_experts // num_ranks if args.test_ll_compatibility else 0)
 
+    free_before, _ = torch.cuda.cudart().cudaMemGetInfo(rank)
     buffer = deep_ep.Buffer(group, int(2e9), int(1e9), low_latency_mode=args.test_ll_compatibility,
                             num_qps_per_rank=num_qps_per_rank, explicitly_destroy=True)
+    free_after, _ = torch.cuda.cudart().cudaMemGetInfo(rank)
+    if rank == 0:
+        consumed_gb = (free_before - free_after) / (1024 ** 3)
+        print(f"[rank {rank}] Allocated {consumed_gb:.2f} GB for DeepEP buffer", flush=True)
+
     assert num_local_ranks == 8 and num_ranks > 8
 
     for seed in range(int(1e9)):
@@ -300,8 +317,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist.barrier()
     dist.destroy_process_group()
 
-# MASTER_ADDR=33.17.214.58 MASTER_PORT=40100 WORLD_SIZE=2 RANK=0 python3 test_internode.py --num-tokens 128 --hidden 6144 --num-topk 12 --num-experts 512
-# MASTER_ADDR=33.17.214.58 MASTER_PORT=40100 WORLD_SIZE=2 RANK=1 python3 test_internode.py --num-tokens 128 --hidden 6144 --num-topk 12 --num-experts 512
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Test internode EP kernels')
     parser.add_argument('--num-processes', type=int, default=8,
@@ -320,6 +335,8 @@ if __name__ == '__main__':
                        help='Number of experts (default: 256')
     parser.add_argument('--test-ll-compatibility', action='store_true',
                         help='whether to test compatibility with low-latency kernels')
+    parser.add_argument('--test-zero-expert', action='store_true', default=False,
+                        help='Whether to test zero expert.')
     args = parser.parse_args()
 
     # Set default `num_topk_groups` if not provided

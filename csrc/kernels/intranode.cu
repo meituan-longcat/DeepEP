@@ -577,7 +577,7 @@ void cached_notify_combine(void** buffer_ptrs, int* send_head, int num_channels,
 template<typename dtype_t, int kNumRanks, int kNumThreads, int kNumTMABytesPerWarp>
 __global__ void __launch_bounds__(kNumThreads, 1)
 combine(dtype_t* recv_x, float* recv_topk_weights,
-        const dtype_t* x, const float* topk_weights,
+        const dtype_t* x, const float* topk_weights, const int64_t *topk_idx_ori, const float* topk_weights_ori, dtype_t *x_ori,
         const dtype_t* bias_0, const dtype_t* bias_1,
         const int* src_idx, const int* rank_prefix_matrix, const int* channel_prefix_matrix,
         int* send_head, int num_tokens, int num_recv_tokens, int hidden, int num_topk,
@@ -677,7 +677,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                     channel_src_idx_buffers[dst_slot_idx] = __ldg(src_idx + token_idx + i);
 
                 // Send `topk_weights`
-                if (num_topk > 0 and lane_id < num_topk)
+                if (num_topk > 0 and lane_id < num_topk and topk_weights != nullptr)
                     channel_topk_weights_buffers[dst_slot_idx * num_topk + lane_id] = __ldg(topk_weights + (token_idx + i) * num_topk + lane_id);
             }
             token_idx += num_round_tokens;
@@ -770,6 +770,19 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                 if (lane_id < kNumRanks)
                     expected_head = ld_nc_global(send_head + token_idx * kNumRanks + lane_id);
 
+                // check zero expert and reduce weights
+                float reg_topk_weights = 0;
+                if (x_ori != nullptr) {
+                    EP_DEVICE_ASSERT(num_topk != 0);
+                    #pragma unroll
+                    for (int i = 0; i < num_topk; i ++) {
+                        int topk_idx_reg = static_cast<int>(__ldg(topk_idx_ori + token_idx * num_topk + i));
+                        if(topk_idx_reg == -1) {
+                            reg_topk_weights += __ldg(topk_weights_ori + token_idx * num_topk + i);
+                        }
+                    }
+                }
+
                 auto start_time = clock64();
                 while (__any_sync(0xffffffff, channel_tail_idx[lane_id] <= expected_head and expected_head >= 0)) {
                     // Timeout check
@@ -830,6 +843,14 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                         for (int k = 0; k < kDtypePerInt4; ++ k)
                             values[k] += static_cast<float>(recv_value_dtypes[k]);
                     }
+                    // reduce
+                    if (x_ori != nullptr && reg_topk_weights != 0) {
+                        int4 recv_value_int4 = (reinterpret_cast<int4*>(x_ori) + token_idx * hidden_int4)[i];
+                        auto recv_value_dtypes = reinterpret_cast<dtype_t*>(&recv_value_int4);
+                        #pragma unroll
+                        for (int k = 0; k < kDtypePerInt4; ++ k)
+                            values[k] += static_cast<float>(recv_value_dtypes[k]) * reg_topk_weights;
+                    }
 
                     // Cast back to `dtype_t`
                     int4 out_int4;
@@ -863,7 +884,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                 }
 
                 // Reduce `topk_weights`
-                if (lane_id < num_topk) {
+                if (lane_id < num_topk && recv_topk_weights != nullptr) {
                     float value = 0;
                     #pragma unroll
                     for (int i = 0; i < num_topk_ranks; ++ i)
@@ -892,7 +913,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
 
 void combine(cudaDataType_t type,
              void* recv_x, float* recv_topk_weights,
-             const void* x, const float* topk_weights,
+             const void* x, const float* topk_weights, const int64_t *topk_idx_ori, const float* topk_weights_ori, void *x_ori,
              const void* bias_0, const void* bias_1,
              const int* src_idx, const int* rank_prefix_matrix, const int* channel_prefix_matrix,
              int* send_head, int num_tokens, int num_recv_tokens, int hidden, int num_topk,
@@ -910,7 +931,7 @@ void combine(cudaDataType_t type,
     SET_SHARED_MEMORY_FOR_TMA(kernel); \
     LAUNCH_KERNEL(&cfg, kernel, \
         reinterpret_cast<dtype*>(recv_x), recv_topk_weights, \
-        reinterpret_cast<const dtype*>(x), topk_weights,   \
+        reinterpret_cast<const dtype*>(x), topk_weights, topk_idx_ori, topk_weights_ori, reinterpret_cast<dtype*>(x_ori), \
         reinterpret_cast<const dtype*>(bias_0), reinterpret_cast<const dtype*>(bias_1), \
         src_idx, rank_prefix_matrix, channel_prefix_matrix, \
         send_head, num_tokens, num_recv_tokens, hidden, num_topk, \

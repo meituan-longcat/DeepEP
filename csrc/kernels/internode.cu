@@ -383,6 +383,7 @@ dispatch(int4* recv_x, float* recv_x_scales, int64_t* recv_topk_idx, float* recv
     const bool is_forwarder = sm_id % 2 == 0;
     const auto rdma_rank = rank / NUM_MAX_NVL_PEERS, nvl_rank = rank % NUM_MAX_NVL_PEERS;
 
+    // [QA] why the second condition
     EP_DEVICE_ASSERT(ibgda_get_state()->num_rc_per_pe == num_channels or ibgda_get_state()->num_rc_per_pe >= num_sms);
 
     const auto role_meta = [=]() -> std::pair<WarpRole, int> {
@@ -1344,9 +1345,9 @@ __device__ int combine_token(bool is_token_in_rank, int head_idx,
                 for (int k = 0; k < kDtypePerInt4; ++ k)
                     values[k] += static_cast<float>(recv_value_dtypes[k]);
             }
-
-            // [do] 确定values是否要加上origin_x
-            if(topk_weights_reg != 0) {
+            
+            // reduce
+            if(origin_x_row != nullptr && topk_weights_reg != 0) {
                 #pragma unroll
                 for (int k = 0; k < kDtypePerInt4; ++ k) {
                     values[k] += static_cast<float>(

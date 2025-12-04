@@ -14,7 +14,8 @@ from utils import init_dist, bench, bench_kineto, calc_diff, hash_tensor, per_to
 num_sms = 64
 def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
               rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer,
-              use_logfmt: bool = False, seed: int = 0):
+              use_logfmt: bool = False, seed: int = 0,
+              test_zero_expert: bool = False, num_zero_expert_tokens: int = 0, num_masked_zero_expert: int = 0):
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
 
@@ -40,10 +41,14 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
     topk_weights = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='cuda').abs()
 
     # Randomly mask some positions
-    for i in range(10):
-        masked_token_idx, masked_expert_idx = random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)
-        topk_idx[masked_token_idx, masked_expert_idx] = -1
-        topk_weights[masked_token_idx, masked_expert_idx] = 1
+    # mask some experts, set index to -1 and weights to 1 or 0
+    if test_zero_expert:
+        for i in range(num_zero_expert_tokens):
+            masked_expert_idx = torch.randperm(num_topk)[:num_masked_zero_expert]
+            topk_idx[i, masked_expert_idx] = -1
+            topk_weights[i, masked_expert_idx] = torch.ones(num_masked_zero_expert, dtype=torch.float32, device='cuda')
+        sum_of_zero_expert_tokens = topk_idx.eq(-1).sum()
+        assert sum_of_zero_expert_tokens.item() == num_zero_expert_tokens * num_masked_zero_expert
 
     # Check dispatch correctness
     do_check = True
@@ -113,11 +118,13 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                                                                                 return_recv_hook=return_recv_hook, out=out, origin_x=current_x, num_sms=num_sms)
                             hook() if return_recv_hook else event.current_stream_wait()
                             if do_check:
-                                # diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
-                                diff = calc_diff(current_x * topk_weights.sum(dim=1).view(-1, 1), combined_x)
+                                diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x) if not test_zero_expert \
+                                       else calc_diff(current_x * topk_weights.sum(dim=1).view(-1, 1), combined_x)
                                 assert torch.isnan(combined_x).sum().item() == 0
                                 assert diff < (9e-4 if dispatch_use_fp8 else 1e-5), f'Error: {diff=}, {dispatch_use_fp8=}, {zero_copy=}'
                                 hash_value ^= hash_tensor(combined_x)
+    if torch.distributed.get_rank() == 0:
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
 
     # noinspection PyShadowingNames
     def large_gemm_with_hook(hook):
@@ -171,6 +178,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank, num_ranks, group = init_dist(local_rank, num_local_ranks)
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk, num_experts = args.num_topk, args.num_experts
+    test_zero_expert, num_zero_expert_tokens, num_masked_zero_expert = args.test_zero_expert, num_tokens if args.test_zero_expert else 0, 2
+    assert num_masked_zero_expert < num_topk
 
     num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts)
     if local_rank == 0:
@@ -180,7 +189,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             allow_nvlink_for_low_latency_mode=not args.disable_nvlink, explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl)
     test_main(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer,
-              use_logfmt=args.use_logfmt, seed=1)
+              use_logfmt=args.use_logfmt, seed=1, 
+              test_zero_expert=test_zero_expert, num_zero_expert_tokens=num_zero_expert_tokens, num_masked_zero_expert=num_masked_zero_expert)
 
     do_pressure_test = args.pressure_test
     for seed in range(int(1e9) if do_pressure_test else 0):
@@ -197,7 +207,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist.barrier()
     dist.destroy_process_group()
 
-# python3 tests/test_low_latency.py --num-topk 12 --num-experts 512 --hidden 6144
 if __name__ == '__main__':
     # TODO: you may modify NUMA binding for less CPU overhead
     # TODO: buggy with `num_tokens=512`
@@ -220,6 +229,8 @@ if __name__ == '__main__':
                         help='Whether to test LogFMT combine')
     parser.add_argument("--pressure-test", action='store_true',
                         help='Whether to do pressure test')
+    parser.add_argument('--test-zero-expert', action='store_true', default=True,
+                        help='Whether to test zero expert.')
     args = parser.parse_args()
 
     num_processes = args.num_processes

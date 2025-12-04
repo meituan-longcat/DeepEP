@@ -393,6 +393,9 @@ Buffer::intranode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
     }
 
     // Wait previous tasks to be finished
+    // [QA] 如果allocate_on_comm_stream == false、即通信在默认流上，为啥还需要comm_stream等待compute_stream呢？
+    //      1. 这里建立stream同步关系，不会阻塞CPU
+    //      2. 若通信在默认流上，这里也没什么错
     if (previous_event.has_value()) {
         stream_wait(comm_stream, previous_event.value());
     } else {
@@ -464,6 +467,7 @@ Buffer::intranode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
                 if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - start_time).count() > NUM_CPU_TIMEOUT_SECS)
                     throw std::runtime_error("DeepEP error: CPU recv timeout");
             }
+            // [QA] 为什么这个变量没有绑定到stream上
             num_recv_tokens_per_expert_list = std::vector<int>(moe_recv_expert_counter, moe_recv_expert_counter + num_local_experts);
         }
     }
@@ -516,6 +520,7 @@ Buffer::intranode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
     // Wait streams
     std::optional<EventHandle> event;
     if (async) {
+        // [QA] 费解
         event = EventHandle(comm_stream);
         for (auto& t: {x, is_token_in_rank, rank_prefix_matrix, channel_prefix_matrix, recv_x, recv_src_idx, recv_channel_prefix_matrix, send_head}) {
             t.record_stream(comm_stream);
@@ -540,7 +545,8 @@ Buffer::intranode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
-Buffer::intranode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights,
+Buffer::intranode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights, 
+                          const std::optional<torch::Tensor>& topk_idx_ori, const std::optional<torch::Tensor>& topk_weights_ori, const std::optional<torch::Tensor>& x_ori,
                           const std::optional<torch::Tensor>& bias_0, const std::optional<torch::Tensor>& bias_1,
                           const torch::Tensor& src_idx, const torch::Tensor& rank_prefix_matrix, const torch::Tensor& channel_prefix_matrix,
                           const torch::Tensor& send_head, const Config& config, std::optional<EventHandle>& previous_event, bool async, bool allocate_on_comm_stream) {
@@ -591,6 +597,18 @@ Buffer::intranode_combine(const torch::Tensor& x, const std::optional<torch::Ten
         recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
     }
 
+    int64_t *topk_idx_ori_ptr = nullptr;
+    float *topk_weights_ori_ptr = nullptr;
+    void *x_ori_ptr = nullptr;
+    if(x_ori.has_value()) {
+        EP_HOST_ASSERT(topk_idx_ori.has_value());
+        EP_HOST_ASSERT(topk_weights_ori.has_value());
+        topk_idx_ori_ptr = topk_idx_ori->data_ptr<int64_t>();
+        topk_weights_ori_ptr = topk_weights_ori->data_ptr<float>();
+        x_ori_ptr = x_ori->data_ptr();
+        num_topk = static_cast<int>(topk_idx_ori->size(1)); // be careful
+    }
+
     // Launch barrier and reset queue head and tail
     EP_HOST_ASSERT(num_channels * num_ranks * sizeof(int) * 2 <= num_nvl_bytes);
     intranode::cached_notify_combine(buffer_ptrs_gpu, send_head.data_ptr<int>(),
@@ -618,7 +636,7 @@ Buffer::intranode_combine(const torch::Tensor& x, const std::optional<torch::Ten
                    <= num_nvl_bytes);
     intranode::combine(at::cuda::ScalarTypeToCudaDataType(x.scalar_type()),
                        recv_x.data_ptr(), recv_topk_weights_ptr,
-                       x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
+                       x.data_ptr(), topk_weights_ptr, topk_idx_ori_ptr, topk_weights_ori_ptr, x_ori_ptr, bias_ptrs[0], bias_ptrs[1],
                        src_idx.data_ptr<int>(), rank_prefix_matrix.data_ptr<int>(), channel_prefix_matrix.data_ptr<int>(),
                        send_head.data_ptr<int>(), num_tokens, num_recv_tokens, hidden, num_topk,
                        buffer_ptrs_gpu, rank, num_ranks,
@@ -932,7 +950,8 @@ Buffer::internode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
-Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights, const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& origin_topk_weights, const std::optional<torch::Tensor> &origin_x,
+Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights, 
+                          const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& origin_topk_weights, const std::optional<torch::Tensor> &origin_x,
                           const std::optional<torch::Tensor>& bias_0, const std::optional<torch::Tensor>& bias_1,
                           const torch::Tensor& src_meta, const torch::Tensor& is_combined_token_in_rank,
                           const torch::Tensor& rdma_channel_prefix_matrix, const torch::Tensor& rdma_rank_prefix_sum, const torch::Tensor& gbl_channel_prefix_matrix,
@@ -983,9 +1002,6 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
     auto combined_topk_weights = std::optional<torch::Tensor>();
     float* topk_weights_ptr = nullptr;
     float* combined_topk_weights_ptr = nullptr;
-    int64_t* topk_idx_ptr = nullptr;
-    float* ori_topk_weights_ptr = nullptr;
-    void* origin_x_ptr = nullptr;
     if (topk_weights.has_value()) {
         EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_contiguous());
         EP_HOST_ASSERT(topk_weights->size(0) == num_tokens);
@@ -996,6 +1012,9 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
         combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
     }
 
+    int64_t* topk_idx_ptr = nullptr;
+    float* ori_topk_weights_ptr = nullptr;
+    void* origin_x_ptr = nullptr;
     if (origin_x.has_value()) {
         topk_idx_ptr = topk_idx->data_ptr<int64_t>();
         ori_topk_weights_ptr = origin_topk_weights->data_ptr<float>();

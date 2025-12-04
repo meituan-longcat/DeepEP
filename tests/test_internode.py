@@ -335,7 +335,7 @@ if __name__ == '__main__':
                        help='Number of experts (default: 256')
     parser.add_argument('--test-ll-compatibility', action='store_true',
                         help='whether to test compatibility with low-latency kernels')
-    parser.add_argument('--test-zero-expert', action='store_true', default=False,
+    parser.add_argument('--test-zero-expert', action='store_true', default=True,
                         help='Whether to test zero expert.')
     args = parser.parse_args()
 

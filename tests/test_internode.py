@@ -272,10 +272,10 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_sms = 24
     num_qps_per_rank = max(num_sms, ll_num_experts // num_ranks if args.test_ll_compatibility else 0)
 
-    free_before, _ = torch.cuda.cudart().cudaMemGetInfo(rank)
+    free_before, _ = torch.cuda.cudart().cudaMemGetInfo(local_rank)
     buffer = deep_ep.Buffer(group, int(2e9), int(1e9), low_latency_mode=args.test_ll_compatibility,
                             num_qps_per_rank=num_qps_per_rank, explicitly_destroy=True)
-    free_after, _ = torch.cuda.cudart().cudaMemGetInfo(rank)
+    free_after, _ = torch.cuda.cudart().cudaMemGetInfo(local_rank)
     if rank == 0:
         consumed_gb = (free_before - free_after) / (1024 ** 3)
         print(f"[rank {rank}] Allocated {consumed_gb:.2f} GB for DeepEP buffer", flush=True)

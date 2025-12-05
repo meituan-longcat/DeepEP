@@ -291,7 +291,7 @@ if __name__ == '__main__':
                        help='Number of top-k experts (default: 8)')
     parser.add_argument('--num-experts', type=int, default=256,
                        help='Number of experts (default: 256)')
-    parser.add_argument('--test-zero-expert', action='store_true', default=True,
+    parser.add_argument('--test-zero-expert', action='store_true',
                         help='Whether to test zero expert.')
     args = parser.parse_args()
 

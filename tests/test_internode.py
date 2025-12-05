@@ -3,7 +3,6 @@ import os
 import time
 import torch
 import torch.distributed as dist
-import random
 
 # noinspection PyUnresolvedReferences
 import deep_ep
@@ -25,7 +24,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
 
     assert num_experts % num_ranks == 0 and num_local_ranks == 8
     if local_rank == 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk_groups={num_topk_groups}, num_topk={num_topk}', flush=True)
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk_groups={num_topk_groups}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
 
     # Random data
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * rank
@@ -203,8 +202,6 @@ def test_main(args: argparse.Namespace, num_sms: int,
 
                     if local_rank == 0:
                         print(' passed', flush=True)
-    if local_rank== 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
     if local_rank == 0:
         print('', flush=True)
 
@@ -276,9 +273,9 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     buffer = deep_ep.Buffer(group, int(2e9), int(1e9), low_latency_mode=args.test_ll_compatibility,
                             num_qps_per_rank=num_qps_per_rank, explicitly_destroy=True)
     free_after, _ = torch.cuda.cudart().cudaMemGetInfo(local_rank)
-    if rank == 0:
+    if local_rank == 0:
         consumed_gb = (free_before - free_after) / (1024 ** 3)
-        print(f"[rank {rank}] Allocated {consumed_gb:.2f} GB for DeepEP buffer", flush=True)
+        print(f"[local_rank {rank}] Allocated {consumed_gb:.2f} GB for DeepEP buffer", flush=True)
 
     assert num_local_ranks == 8 and num_ranks > 8
 
@@ -335,7 +332,7 @@ if __name__ == '__main__':
                        help='Number of experts (default: 256')
     parser.add_argument('--test-ll-compatibility', action='store_true',
                         help='whether to test compatibility with low-latency kernels')
-    parser.add_argument('--test-zero-expert', action='store_true', default=True,
+    parser.add_argument('--test-zero-expert', action='store_true',
                         help='Whether to test zero expert.')
     args = parser.parse_args()
 

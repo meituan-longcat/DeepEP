@@ -26,6 +26,9 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
     rank_offset = 128
     assert num_ranks - rank_offset < 257, 'Too many ranks (exceeding test precision limit)'
 
+    if torch.distributed.get_rank() == 0:
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
+
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * (rank - rank_offset)
     x[:, -128:] = torch.arange(num_tokens, device='cuda').to(torch.bfloat16).view(-1, 1)
     x_list = [x]
@@ -123,8 +126,6 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                                 assert torch.isnan(combined_x).sum().item() == 0
                                 assert diff < (9e-4 if dispatch_use_fp8 else 1e-5), f'Error: {diff=}, {dispatch_use_fp8=}, {zero_copy=}'
                                 hash_value ^= hash_tensor(combined_x)
-    if torch.distributed.get_rank() == 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
 
     # noinspection PyShadowingNames
     def large_gemm_with_hook(hook):
@@ -229,7 +230,7 @@ if __name__ == '__main__':
                         help='Whether to test LogFMT combine')
     parser.add_argument("--pressure-test", action='store_true',
                         help='Whether to do pressure test')
-    parser.add_argument('--test-zero-expert', action='store_true', default=True,
+    parser.add_argument('--test-zero-expert', action='store_true',
                         help='Whether to test zero expert.')
     args = parser.parse_args()
 

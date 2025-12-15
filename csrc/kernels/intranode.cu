@@ -774,6 +774,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                 float reg_topk_weights = 0;
                 if (x_ori != nullptr) {
                     EP_DEVICE_ASSERT(num_topk != 0);
+                    EP_DEVICE_ASSERT(topk_idx_ori != nullptr and topk_weights_ori != nullptr);
                     #pragma unroll
                     for (int i = 0; i < num_topk; i ++) {
                         int topk_idx_reg = static_cast<int>(__ldg(topk_idx_ori + token_idx * num_topk + i));

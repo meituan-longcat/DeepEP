@@ -17,6 +17,7 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk, num_experts = args.num_topk, args.num_experts
     test_zero_expert, num_zero_expert_tokens, num_masked_zero_expert = args.test_zero_expert, num_tokens if args.test_zero_expert else 0, 2
+    test_unbalanced_dist = args.test_unbalanced_dist
     assert num_masked_zero_expert < num_topk
 
     assert num_experts % num_ranks == 0
@@ -29,7 +30,8 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
     x_e4m3 = per_token_cast_to_fp8(x) if deep_ep.Buffer.is_sm90_compiled() else None
     x_e4m3 = (x_e4m3[0], x_e4m3[1].T.contiguous().T) if x_e4m3 is not None else None
     scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='cuda').abs() + 1
-    topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)[1]
+    topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)[1] if not test_unbalanced_dist \
+        else torch.arange(num_topk, device=scores.device).unsqueeze(0).expand(num_tokens, -1).contiguous()
     topk_weights = torch.ones((num_tokens, num_topk), dtype=torch.float32, device='cuda') * rank
     topk_weights_pure_rand = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='cuda')
     # mask some experts, set index to -1 and weights to 1 or 0
@@ -293,6 +295,8 @@ if __name__ == '__main__':
                        help='Number of experts (default: 256)')
     parser.add_argument('--test-zero-expert', action='store_true',
                         help='Whether to test zero expert.')
+    parser.add_argument('--test-unbalanced-dist', action='store_true',
+                        help='Whether to test unbalanced distribution.')
     args = parser.parse_args()
 
     num_processes = args.num_processes

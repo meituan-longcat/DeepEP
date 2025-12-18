@@ -71,6 +71,8 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
     is_token_in_rank = token_idx_in_rank >= 0
     gbl_num_tokens_per_rank = num_tokens_per_rank.clone()
     dist.all_reduce(gbl_num_tokens_per_rank, group=group)
+    if local_rank == 0:
+        print(f'[layout] gbl_num_tokens_per_rank={gbl_num_tokens_per_rank}', flush=True)
 
     ref_num_tokens_per_rank, _, ref_num_tokens_per_expert, ref_is_token_in_rank, _ = \
         buffer.get_dispatch_layout(topk_idx, num_experts)

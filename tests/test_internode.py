@@ -26,7 +26,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
     assert num_experts % num_ranks == 0 and num_local_ranks == 8
     if local_rank == 0:
         print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk_groups={num_topk_groups}, num_topk={num_topk}, '
-              f'{test_zero_expert=}, {num_zero_expert_tokens=}, {test_unbalanced_dist=}', flush=True)
+              f'{test_zero_expert=}, {num_zero_expert_tokens=}, {num_masked_zero_expert=}, {test_unbalanced_dist=}', flush=True)
 
     # Random data
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * rank
@@ -91,6 +91,8 @@ def test_main(args: argparse.Namespace, num_sms: int,
     is_token_in_rank = token_idx_in_rank >= 0
     gbl_num_tokens_per_rank = num_tokens_per_rank.clone()
     dist.all_reduce(gbl_num_tokens_per_rank, group=group)
+    if local_rank == 0:
+        print(f'[layout] gbl_num_tokens_per_rank={gbl_num_tokens_per_rank}', flush=True)
 
     ref_num_tokens_per_rank, ref_num_tokens_per_rdma_rank, ref_num_tokens_per_expert, ref_is_token_in_rank, _ = \
         buffer.get_dispatch_layout(topk_idx, num_experts)

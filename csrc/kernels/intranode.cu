@@ -778,7 +778,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
                     #pragma unroll
                     for (int i = 0; i < num_topk; i ++) {
                         int topk_idx_reg = static_cast<int>(__ldg(topk_idx_ori + token_idx * num_topk + i));
-                        if(topk_idx_reg == -1) {
+                        if(topk_idx_reg < 0) {
                             reg_topk_weights += __ldg(topk_weights_ori + token_idx * num_topk + i);
                         }
                     }

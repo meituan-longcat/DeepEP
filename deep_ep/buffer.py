@@ -386,9 +386,9 @@ class Buffer:
     # noinspection PyTypeChecker
     def combine(self, x: torch.Tensor, handle: Tuple,
                 topk_weights: Optional[torch.Tensor] = None,
-                topk_idx: Optional[torch.Tensor] = None,
-                origin_topk_weights: Optional[torch.Tensor] = None,
-                origin_x: Optional[torch.Tensor] = None,
+                topk_idx_ori: Optional[torch.Tensor] = None,
+                topk_weights_ori: Optional[torch.Tensor] = None,
+                x_ori: Optional[torch.Tensor] = None,
                 bias: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]] = None,
                 config: Optional[Config] = None,
                 previous_event: Optional[EventOverlap] = None, async_finish: bool = False,
@@ -421,7 +421,7 @@ class Buffer:
 
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
-            return self.internode_combine(x, handle, topk_weights, topk_idx, origin_topk_weights, origin_x, bias, config, previous_event, async_finish, allocate_on_comm_stream)
+            return self.internode_combine(x, handle, topk_weights, topk_idx_ori, topk_weights_ori, x_ori, bias, config, previous_event, async_finish, allocate_on_comm_stream)
 
         # NOTES: the second `_` is for the sending side, so we should use the third one
         rank_prefix_matrix, _, channel_prefix_matrix, src_idx, is_recv_token_in_rank, send_head = handle
@@ -429,7 +429,7 @@ class Buffer:
 
         # Launch the kernel
         recv_x, recv_topk_weights, event = self.runtime.intranode_combine(
-            x, topk_weights, topk_idx, origin_topk_weights, origin_x, bias_0, bias_1,
+            x, topk_weights, topk_idx_ori, topk_weights_ori, x_ori, bias_0, bias_1,
             src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, config,
             getattr(previous_event, 'event', None), async_finish, allocate_on_comm_stream)
         return recv_x, recv_topk_weights, EventOverlap(event)
@@ -489,8 +489,8 @@ class Buffer:
     def internode_combine(self, x: torch.Tensor, handle: Union[tuple, list],
                           topk_weights: Optional[torch.Tensor] = None,
                           topk_idx: Optional[torch.Tensor] = None,
-                          origin_topk_weights: Optional[torch.Tensor] = None,
-                          origin_x: Optional[torch.Tensor] = None,
+                          topk_weights_ori: Optional[torch.Tensor] = None,
+                          x_ori: Optional[torch.Tensor] = None,
                           bias: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]] = None,
                           config: Optional[Config] = None,
                           previous_event: Optional[EventOverlap] = None, async_finish: bool = False,
@@ -511,7 +511,7 @@ class Buffer:
 
         # Launch the kernel
         combined_x, combined_topk_weights, event = self.runtime.internode_combine(
-            x, topk_weights, topk_idx, origin_topk_weights, origin_x, bias_0, bias_1,
+            x, topk_weights, topk_idx, topk_weights_ori, x_ori, bias_0, bias_1,
             src_meta, is_combined_token_in_rank,
             rdma_channel_prefix_matrix, rdma_rank_prefix_sum, gbl_channel_prefix_matrix,
             send_rdma_head, send_nvl_head, config, getattr(previous_event, 'event', None),
@@ -606,7 +606,7 @@ class Buffer:
     def low_latency_combine(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor,
                             handle: tuple, use_logfmt: bool = False, zero_copy: bool = False, async_finish: bool = False,
                             return_recv_hook: bool = False, out: Optional[torch.Tensor] = None,
-                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None, origin_x: Optional[torch.Tensor] = None, num_sms: int = -1) -> \
+                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None, x_ori: Optional[torch.Tensor] = None, num_sms: int = -1) -> \
             Tuple[torch.Tensor, EventOverlap, Callable]:
         """
         A low-latency implementation for combining tokens (reduce **with weights**) with IBGDA.
@@ -642,7 +642,7 @@ class Buffer:
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
         src_info, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
-        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, origin_x, src_info, layout_range,
+        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, x_ori, src_info, layout_range,
                                                                    combine_wait_recv_cost_stats,
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
                                                                    use_logfmt, zero_copy, async_finish, return_recv_hook,

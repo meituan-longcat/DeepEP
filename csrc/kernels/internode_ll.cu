@@ -553,9 +553,9 @@ __forceinline__ __device__ void decode_and_accumulate(uint32_t* ld_buffer, float
 
 template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kNumMaxUnrolls>
 __global__ __launch_bounds__(1024, 1) void
-combine(void* combined_x, void* origin_x,
+combine(void* combined_x,
         void* rdma_recv_x, int* rdma_recv_flag, void* rdma_send_x,
-        const void* x, const int64_t* topk_idx, const float* topk_weights,
+        const void* x, const int64_t* topk_idx, const float* topk_weights, void *x_ori,
         const int* src_info, const int64_t* layout_range,
         int64_t* combine_wait_recv_cost_stats,
         int* next_clean, int num_next_clean_int,
@@ -844,12 +844,12 @@ combine(void* combined_x, void* origin_x,
                     if (i == num_topk && topk_weights_reg == 0)
                         continue;
                     if (topk_weights_reg != 0)
-                        EP_DEVICE_ASSERT(origin_x != nullptr);
+                        EP_DEVICE_ASSERT(x_ori != nullptr);
 
                     mbarrier_wait<true>(empty_barriers[stage_idx], tma_phase, stage_idx);
                     auto buffer = (i != num_topk) ?
                         static_cast<uint8_t*>(rdma_recv_x) + (topk_idx_reg * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot :
-                        static_cast<uint8_t*>(origin_x) + token_idx * kHidden * sizeof(__nv_bfloat16);
+                        static_cast<uint8_t*>(x_ori) + token_idx * kHidden * sizeof(__nv_bfloat16);
                     if constexpr (kUseLogFMT) {
                         logfmt_check_amaxmin<kNumDivisions / 2, kNumSendUnrolls, kNumRecvUnrolls>(
                             buffer, reinterpret_cast<float2*>(log_amax_buffers[stage_idx]),
@@ -934,9 +934,9 @@ combine(void* combined_x, void* origin_x,
     }
 }
 
-void combine(void* combined_x, void* origin_x,
+void combine(void* combined_x,
              void* rdma_recv_x, int* rdma_recv_flag, void* rdma_send_x,
-             const void* x, const int64_t* topk_idx, const float* topk_weights,
+             const void* x, const int64_t* topk_idx, const float* topk_weights, void *x_ori,
              const int* src_info, const int64_t* layout_range,
              int64_t* combine_wait_recv_cost_stats,
              int* next_clean, int num_next_clean_int,
@@ -985,9 +985,9 @@ auto combine_func = use_logfmt ? \
     combine<false, hidden, kNumMaxTopk, kNumMaxUnrolls>; \
 SET_SHARED_MEMORY_FOR_TMA(combine_func); \
 LAUNCH_KERNEL(&cfg, combine_func, \
-              combined_x, origin_x, \
+              combined_x, \
               rdma_recv_x, rdma_recv_flag, rdma_send_x, \
-              x, topk_idx, topk_weights, src_info, layout_range, \
+              x, topk_idx, topk_weights, x_ori, src_info, layout_range, \
               combine_wait_recv_cost_stats, \
               next_clean, num_next_clean_int, \
               atomic_clean_flag, \

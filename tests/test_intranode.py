@@ -22,7 +22,9 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
 
     assert num_experts % num_ranks == 0
     if local_rank == 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
+        print(f"[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}, "
+              f"{num_masked_zero_expert=}, {test_unbalanced_dist=}"
+              ,flush=True)
 
     # Random data
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * rank
@@ -164,9 +166,9 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
                     if with_topk:
                         combine_args.update({'topk_weights': recv_topk_weights})
                     if test_zero_expert:
-                        combine_args.update({'topk_idx': topk_idx,
-                            'origin_topk_weights': topk_weights_pure_rand if current_x is x_pure_rand else topk_weights, 
-                            'origin_x': x_pure_rand if current_x is x_pure_rand else x})
+                        combine_args.update({'topk_idx_ori': topk_idx,
+                            'topk_weights_ori': topk_weights_pure_rand if current_x is x_pure_rand else topk_weights, 
+                            'x_ori': x_pure_rand if current_x is x_pure_rand else x})
                     if previous_mode:
                         combine_args.update({'previous_event': buffer.capture()})
                     combined_x, combined_topk_weights, event = buffer.combine(**combine_args)

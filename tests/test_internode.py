@@ -20,11 +20,13 @@ def test_main(args: argparse.Namespace, num_sms: int,
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk_groups, num_topk, num_experts = args.num_topk_groups, args.num_topk, args.num_experts
     test_zero_expert, num_zero_expert_tokens, num_masked_zero_expert = args.test_zero_expert, num_tokens if args.test_zero_expert else 0, 2
+    test_unbalanced_dist = args.test_unbalanced_dist
     assert num_masked_zero_expert < num_topk
 
     assert num_experts % num_ranks == 0 and num_local_ranks == 8
     if local_rank == 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk_groups={num_topk_groups}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk_groups={num_topk_groups}, num_topk={num_topk}, '
+              f'{test_zero_expert=}, {num_zero_expert_tokens=}, {test_unbalanced_dist=}', flush=True)
 
     # Random data
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * rank
@@ -37,6 +39,8 @@ def test_main(args: argparse.Namespace, num_sms: int,
     group_idx = torch.topk(group_scores, k=num_topk_groups, dim=-1, sorted=False).indices
     masked_scores = create_grouped_scores(scores, group_idx, num_nodes)
     topk_idx = torch.topk(masked_scores, num_topk, dim=-1, largest=True, sorted=False)[1]
+    topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)[1] if not test_unbalanced_dist \
+        else torch.arange(num_topk, device=scores.device).unsqueeze(0).expand(num_tokens, -1).contiguous()
     topk_weights = torch.ones((num_tokens, num_topk), dtype=torch.float32, device='cuda') * rank
     topk_weights_pure_rand = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='cuda')
     # mask some experts, set index to -1 and weights to 1 or 0
@@ -176,9 +180,9 @@ def test_main(args: argparse.Namespace, num_sms: int,
                     if with_topk:
                         combine_args.update({'topk_weights': recv_topk_weights})
                     if test_zero_expert:
-                        combine_args.update({'topk_idx': topk_idx, 
-                                    'origin_topk_weights': topk_weights_pure_rand if is_rand else topk_weights, 
-                                    'origin_x': x_pure_rand if is_rand else x})
+                        combine_args.update({'topk_idx_ori': topk_idx, 
+                                    'topk_weights_ori': topk_weights_pure_rand if is_rand else topk_weights, 
+                                    'x_ori': x_pure_rand if is_rand else x})
                     if previous_mode:
                         combine_args.update({'previous_event': buffer.capture()})
                     combined_x, combined_topk_weights, event = buffer.combine(**combine_args)
@@ -334,6 +338,8 @@ if __name__ == '__main__':
                         help='whether to test compatibility with low-latency kernels')
     parser.add_argument('--test-zero-expert', action='store_true',
                         help='Whether to test zero expert.')
+    parser.add_argument('--test-unbalanced-dist', action='store_true',
+                        help='Whether to test unbalanced distribution.')
     args = parser.parse_args()
 
     # Set default `num_topk_groups` if not provided

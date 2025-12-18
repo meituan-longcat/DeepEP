@@ -951,7 +951,7 @@ Buffer::internode_dispatch(const torch::Tensor& x, const std::optional<torch::Te
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
 Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Tensor>& topk_weights, 
-                          const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& origin_topk_weights, const std::optional<torch::Tensor> &origin_x,
+                          const std::optional<torch::Tensor>& topk_idx_ori, const std::optional<torch::Tensor>& topk_weights_ori, const std::optional<torch::Tensor> &x_ori,
                           const std::optional<torch::Tensor>& bias_0, const std::optional<torch::Tensor>& bias_1,
                           const torch::Tensor& src_meta, const torch::Tensor& is_combined_token_in_rank,
                           const torch::Tensor& rdma_channel_prefix_matrix, const torch::Tensor& rdma_rank_prefix_sum, const torch::Tensor& gbl_channel_prefix_matrix,
@@ -1012,13 +1012,13 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
         combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
     }
 
-    int64_t* topk_idx_ptr = nullptr;
-    float* ori_topk_weights_ptr = nullptr;
-    void* origin_x_ptr = nullptr;
-    if (origin_x.has_value()) {
-        topk_idx_ptr = topk_idx->data_ptr<int64_t>();
-        ori_topk_weights_ptr = origin_topk_weights->data_ptr<float>();
-        origin_x_ptr = origin_x->data_ptr();
+    int64_t* topk_idx_ori_ptr = nullptr;
+    float* topk_weights_ori_ptr = nullptr;
+    void* x_ori_ptr = nullptr;
+    if (x_ori.has_value()) {
+        topk_idx_ori_ptr = topk_idx_ori->data_ptr<int64_t>();
+        topk_weights_ori_ptr = topk_weights_ori->data_ptr<float>();
+        x_ori_ptr = x_ori->data_ptr();
     }
 
     // Extra check for avoid-dead-lock design
@@ -1052,7 +1052,7 @@ Buffer::internode_combine(const torch::Tensor& x, const std::optional<torch::Ten
     internode::combine(at::cuda::ScalarTypeToCudaDataType(x.scalar_type()),
                        combined_x.data_ptr(), combined_topk_weights_ptr,
                        is_combined_token_in_rank.data_ptr<bool>(),
-                       x.data_ptr(), topk_weights_ptr, topk_idx_ptr, ori_topk_weights_ptr, origin_x_ptr, bias_ptrs[0], bias_ptrs[1],
+                       x.data_ptr(), topk_weights_ptr, topk_idx_ori_ptr, topk_weights_ori_ptr, x_ori_ptr, bias_ptrs[0], bias_ptrs[1],
                        combined_rdma_head.data_ptr<int>(), combined_nvl_head.data_ptr<int>(),
                        src_meta.data_ptr(), rdma_channel_prefix_matrix.data_ptr<int>(), rdma_rank_prefix_sum.data_ptr<int>(), gbl_channel_prefix_matrix.data_ptr<int>(),
                        num_tokens, num_combined_tokens, hidden, num_topk,
@@ -1235,7 +1235,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 }
 
 std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
-Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights, const std::optional<torch::Tensor>& origin_x,
+Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights, const std::optional<torch::Tensor>& x_ori,
                             const torch::Tensor& src_info, const torch::Tensor& layout_range,
                             const std::optional<torch::Tensor>& combine_wait_recv_cost_stats,
                             int num_max_dispatch_tokens_per_rank, int num_experts,
@@ -1299,10 +1299,10 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
     auto launcher = [=](int phases) {
-        internode_ll::combine(combined_x.data_ptr(), origin_x.has_value() ? origin_x.value().data_ptr() : nullptr,
+        internode_ll::combine(combined_x.data_ptr(),
                               buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer,
                               buffer.combine_rdma_send_buffer,
-                              x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(),
+                              x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), x_ori.has_value() ? x_ori.value().data_ptr() : nullptr,
                               src_info.data_ptr<int>(), layout_range.data_ptr<int64_t>(),
                               combine_wait_recv_cost_stats.has_value() ? combine_wait_recv_cost_stats->data_ptr<int64_t>() : nullptr,
                               next_clean_meta.first, next_clean_meta.second,

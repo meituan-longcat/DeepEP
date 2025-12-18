@@ -27,7 +27,8 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
     assert num_ranks - rank_offset < 257, 'Too many ranks (exceeding test precision limit)'
 
     if torch.distributed.get_rank() == 0:
-        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}', flush=True)
+        print(f'[config] num_tokens={num_tokens}, hidden={hidden}, num_topk={num_topk}, {test_zero_expert=}, {num_zero_expert_tokens=}, '
+              f'{num_masked_zero_expert=}', flush=True)
 
     x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * (rank - rank_offset)
     x[:, -128:] = torch.arange(num_tokens, device='cuda').to(torch.bfloat16).view(-1, 1)
@@ -118,7 +119,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                             combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x, topk_idx, topk_weights, handle,
                                                                                 use_logfmt=use_logfmt,
                                                                                 async_finish=not return_recv_hook, zero_copy=zero_copy,
-                                                                                return_recv_hook=return_recv_hook, out=out, origin_x=current_x, num_sms=num_sms)
+                                                                                return_recv_hook=return_recv_hook, out=out, x_ori=current_x, num_sms=num_sms)
                             hook() if return_recv_hook else event.current_stream_wait()
                             if do_check:
                                 diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x) if not test_zero_expert \
@@ -142,7 +143,7 @@ def test_main(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
                                         use_fp8=True, async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x, topk_idx, topk_weights, handle,
-                                                             use_logfmt=use_logfmt, return_recv_hook=return_recv_hook, origin_x=current_x, num_sms=num_sms)
+                                                             use_logfmt=use_logfmt, return_recv_hook=return_recv_hook, x_ori=current_x, num_sms=num_sms)
         large_gemm_with_hook(hook) if return_recv_hook else None
 
     # Calculate bandwidth
